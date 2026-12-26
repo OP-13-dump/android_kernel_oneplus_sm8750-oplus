@@ -1,29 +1,15 @@
 load("//build/kernel/kleaf:kernel.bzl", "ddk_module")
+load("//msm-kernel:target_variants.bzl", "get_all_la_variants")
+load("//msm-kernel:soc_modules.bzl", "soc_modules")
 load(":oplus_modules_variant.bzl",
-    "LINUX_KERNEL_VERSION",
-    "OPLUS_FEATURES",
     "bazel_support_target",
     "bazel_support_variant",
+    "LINUX_KERNEL_VERSION"
 )
+load(":oplus_modules_variant.bzl", "OPLUS_FEATURES")
 
 bazel_support_platform = "qcom"
-socrepo_support = True
 bazel_wifionly = None
-
-targets = [
-    # keep sorted
-    "art",
-    "art16k",
-]
-
-variants = [
-    # keep sorted
-    "perf",
-    "consolidate",
-]
-
-def get_all_variants():
-    return [(t, v) for t in targets for v in variants]
 
 def oplus_ddk_get_target():
     return bazel_support_target[0]
@@ -80,109 +66,79 @@ def define_oplus_ddk_module(
     defconfig = None,
     copts = None,
     conditional_build = None,
-    config = None,
-    target = None,
-    variant = None,
     **kwargs):
 
-    # If target and variant are provided, use them directly; otherwise iterate over all variants
-    should_format = (target == None or variant == None)
-    if target != None and variant != None:
-        # Use provided target and variant, no formatting for ko_deps, config, name
-        target_variant_list = [(target, variant)]
-    else:
-        # Use all variants, will format ko_deps, config, name
-        target_variant_list = get_all_variants()
+    # Remove modules that do not meet the compilation conditions during compilation
+    if conditional_build:
+        # Decode OPLUS_FEATURES from environment variables
+        oplus_feature_list = oplus_ddk_get_oplus_features()
 
-    for target, variant in target_variant_list:
-        # Set default srcs if not provided
-        # Default to glob all .c and .h files, excluding hidden files
-        if srcs == None:
-            srcs = native.glob(
-                [
-                    "**/*.c",
-                    "**/*.h",
-                ],
-                exclude = [
-                    ".*",
-                    ".*/**",
-                ],
+        skip = 0
+        for k in conditional_build:
+            v = conditional_build[k]
+            sv1 = str(v).upper()
+            sv2 = str(oplus_feature_list.get(k, 'foo')).upper()
+            if sv1 != sv2:
+                skip += 1
+
+        if skip > 0:
+            print("Remove: compilation conditions are not met in %s" % name)
+            print("Settings:", oplus_feature_list)
+            print("Conditionals:", conditional_build)
+            return
+        else:
+            print("Added: compilation conditions are met in %s" % name)
+
+    if srcs == None:
+        srcs = native.glob(
+            [
+                "**/*.c",
+                "**/*.h",
+            ],
+            exclude = [
+                ".*",
+                ".*/**",
+            ],
+        )
+
+    if out == None:
+        out = name + ".ko"
+
+    flattened_conditional_defines = None
+    if conditional_defines:
+        for config_vendor, config_defines in conditional_defines.items():
+            if config_vendor == bazel_support_platform:
+                if flattened_conditional_defines:
+                    flattened_conditional_defines = flattened_conditional_defines + config_defines
+                else:
+                    flattened_conditional_defines = config_defines
+
+    if flattened_conditional_defines:
+        if local_defines:
+            local_defines =  local_defines + flattened_conditional_defines
+        else:
+            local_defines = flattened_conditional_defines
+
+    # drop soc deps a module already lists (ko_deps/header_deps may be a select(): only lists are checked)
+    soc_deps = [d for d in soc_modules(["debug_symbol", "panel_event_notifier", "pinctrl-msm", "qcom-scm", "qmi_helpers", "qpnp-power-on", "qti_pmic_glink", "rproc_qcom_common", "smem"]) if (type(header_deps) != "list" or d not in header_deps) and (type(ko_deps) != "list" or d not in ko_deps)]
+    for target in bazel_support_target:
+        for variant in bazel_support_variant:
+            ddk_module(
+                name = "{}".format(name),
+                srcs = srcs,
+                out = "{}".format(out),
+                local_defines = local_defines,
+                copts = copts,
+                includes = includes,
+                conditional_srcs = conditional_srcs,
+                linux_includes = linux_includes,
+                hdrs = hdrs,
+                deps = ["//msm-kernel:all_headers"] + header_deps + ko_deps + soc_deps,
+                kernel_build = "//msm-kernel:{}_{}".format(target,variant),
+                kconfig = kconfig,
+                defconfig = defconfig,
+                visibility = ["//visibility:public"],
+                **kwargs
             )
 
-        # Set default output name if not provided
-        if out == None:
-            out = name + ".ko"
 
-        # Initialize local_defines if needed
-        if local_defines == None:
-            local_defines = []
-
-        # Merge platform-specific defines from conditional_defines into local_defines
-        if conditional_defines:
-            platform_defines = conditional_defines.get(bazel_support_platform)
-            if platform_defines:
-                local_defines = local_defines + platform_defines
-
-        # Format ko_deps, config, name only if target and variant were not provided
-        if should_format:
-            # Format ko_deps to include target_variant prefix
-            formatted_ko_deps = []
-            for dep in ko_deps:
-                if dep.startswith(":"):
-                    # ":name" -> ":{target}_{variant}_name"
-                    dep_name = dep[1:]
-                    formatted_ko_deps.append(":{}_{}_{}".format(target, variant, dep_name))
-                elif dep.startswith("//vendor/oplus/"):
-                    # "//vendor/oplus/xxxx:name" -> "//vendor/oplus/xxxx:{target}_{variant}_name"
-                    package, dep_name = dep.rsplit(":", 1)
-                    formatted_ko_deps.append("{}:{}_{}_{}".format(package, target, variant, dep_name))
-                elif dep.startswith("//soc-repo:"):
-                    # "//soc-repo:canoe_perf/drivers/..." -> "//soc-repo:{target}_{variant}/drivers/..."
-                    # Extract path part after target_variant prefix
-                    package_part = dep[len("//soc-repo:"):]
-                    parts = package_part.split("/", 1)
-                    if len(parts) == 2:
-                        # Replace existing target_variant with current one
-                        formatted_ko_deps.append("//soc-repo:{}_{}/{}".format(target, variant, parts[1]))
-                    else:
-                        # Should not happen, but keep as is
-                        formatted_ko_deps.append(dep)
-                else:
-                    # Other formats, keep as is
-                    formatted_ko_deps.append(dep)
-
-            # Format config parameter if present (for //soc-repo:target_variant_config format)
-            formatted_config = config
-            if config != None and config.startswith("//soc-repo:") and "_config" in config:
-                # "//soc-repo:canoe_perf_config" -> "//soc-repo:{target}_{variant}_config"
-                formatted_config = "//soc-repo:{}_{}_config".format(target, variant)
-
-            # Format module name
-            formatted_name = "{}_{}_{}".format(target, variant, name)
-        else:
-            # Use original values without formatting
-            formatted_ko_deps = ko_deps
-            formatted_config = config
-            formatted_name = name
-
-        deps_all_headers = ["//soc-repo:all_headers"]
-        all_deps = deps_all_headers + header_deps + formatted_ko_deps
-
-        ddk_module(
-            name = formatted_name,
-            srcs = srcs,
-            out = out,
-            local_defines = local_defines,
-            copts = copts,
-            includes = includes,
-            conditional_srcs = conditional_srcs,
-            linux_includes = linux_includes,
-            hdrs = hdrs,
-            deps = all_deps,
-            kernel_build = "//soc-repo:{}_{}_base_kernel".format(target, variant),
-            kconfig = kconfig,
-            defconfig = defconfig,
-            config = formatted_config,
-            visibility = ["//visibility:public"],
-            **kwargs
-        )

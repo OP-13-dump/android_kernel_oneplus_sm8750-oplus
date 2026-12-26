@@ -1,0 +1,6 @@
+package(default_visibility = ["//visibility:public"])
+alias(name = "all_headers", actual = "//soc-repo:all_headers")
+alias(name = "sun_perf", actual = "//soc-repo:sun_perf_base_kernel")
+alias(name = "sun_perf_config", actual = "//soc-repo:sun_perf_config")
+alias(name = "sun_perf_all_modules", actual = "//soc-repo:sun_perf_all_modules")
+exports_files(["target_variants.bzl", "soc_modules.bzl"])
